@@ -1,141 +1,243 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$Repository = 'C:\NMWEPE\GitHub\stihl configurator\stihl-battery-configurator',
     [string]$MarketplaceRepository = 'C:\NMWEPE\GitHub\westendpower-marketplace-public',
+    [switch]$RecoverMarketplace,
+    [switch]$Preview,
     [switch]$NoPause
 )
+
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'STIHL-Publish-Common.ps1')
+
+$recoveryCommit = 'a4cb1b6a3e74e7777856110224147423d97ea008'
+$recoveryBranch = 'archive/marketplace-before-stihl-recovery-a4cb1b6'
+
+function Invoke-Git([string]$Path, [string[]]$Arguments) {
+    & git -C $Path @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Git $($Arguments[0]) failed in $Path." }
+}
+
 function Assert-GitRepository([string]$Path) {
-    Push-Location -LiteralPath $Path
-    try {
-        $null = & git rev-parse --show-toplevel
-        if ($LASTEXITCODE -ne 0) { throw "Not a Git repository: $Path" }
-        $null = & git symbolic-ref --quiet --short HEAD
-        if ($LASTEXITCODE -ne 0) { throw "Repository has a detached HEAD: $Path" }
-        $null = & git rev-parse --abbrev-ref --symbolic-full-name '@{u}'
-        if ($LASTEXITCODE -ne 0) { throw "Repository has no upstream branch: $Path" }
-        $null = & git remote get-url origin
-        if ($LASTEXITCODE -ne 0) { throw "Repository has no origin remote: $Path" }
-        foreach ($operation in @('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD')) {
-            $operationPath = & git rev-parse --git-path $operation
-            if ($LASTEXITCODE -ne 0) { throw "Cannot check Git operation state: $Path" }
-            if (Test-Path -LiteralPath $operationPath) { throw "Finish or abort the existing Git merge/rebase/cherry-pick first: $Path" }
-        }
-    } finally { Pop-Location }
+    Invoke-Git $Path @('rev-parse', '--show-toplevel') | Out-Null
+    Invoke-Git $Path @('symbolic-ref', '--quiet', '--short', 'HEAD') | Out-Null
+    foreach ($operation in @('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD')) {
+        $operationPath = Invoke-Git $Path @('rev-parse', '--path-format=absolute', '--git-path', $operation)
+        if (Test-Path -LiteralPath $operationPath) { throw "Finish the existing Git operation in $Path before publishing." }
+    }
 }
-function Commit-LocalChanges([string]$Label) {
-    & git add -A
-    if ($LASTEXITCODE -ne 0) { throw "$Label git add failed." }
-    $staged = @(& git diff --cached --name-only)
-    if ($LASTEXITCODE -ne 0) { throw "$Label staged-change check failed." }
-    if ($staged.Count -gt 0) {
-        & git commit -m ("Update $Label " + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
-        if ($LASTEXITCODE -ne 0) { throw "$Label git commit failed." }
-    } else { Write-Host 'No new changes to commit. Checking upstream updates.' }
+
+function Get-MarketplaceUpstream {
+    Invoke-Git $MarketplaceRepository @('fetch', 'origin', 'main') | Out-Host
+    Invoke-Git $MarketplaceRepository @('rev-parse', 'refs/remotes/origin/main')
 }
-function Merge-Upstream([string]$Label, [switch]$Marketplace) {
-    $upstream = & git rev-parse --abbrev-ref --symbolic-full-name '@{u}'
-    if ($LASTEXITCODE -ne 0 -or $upstream -notlike 'origin/*') { throw "$Label must track an origin branch." }
-    & git fetch origin
-    if ($LASTEXITCODE -ne 0) { throw "$Label fetch failed. Your local commits are saved; check your connection and GitHub sign-in." }
-    $before = & git rev-parse HEAD
-    if ($LASTEXITCODE -ne 0) { throw "$Label HEAD check failed." }
-    Write-Host "Bringing in $upstream updates before publishing..."
-    & git merge --no-edit $upstream
+
+function Assert-MarketplaceState([string]$LocalHead, [string]$RemoteHead) {
+    $branch = Invoke-Git $MarketplaceRepository @('symbolic-ref', '--short', 'HEAD')
+    $upstream = Invoke-Git $MarketplaceRepository @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
+    if ($branch -ne 'main' -or $upstream -ne 'origin/main') {
+        throw 'Marketplace must be on main and track origin/main.'
+    }
+    if (@(Invoke-Git $MarketplaceRepository @('status', '--porcelain')).Count -gt 0) {
+        throw 'The Marketplace checkout has local edits. Review them before publishing STIHL.'
+    }
+
+    & git -C $MarketplaceRepository merge-base --is-ancestor $LocalHead $RemoteHead
+    $ancestorStatus = $LASTEXITCODE
+    if ($ancestorStatus -eq 0) { return }
+    if ($ancestorStatus -ne 1) { throw 'Could not compare Marketplace main with GitHub.' }
+    if (-not $RecoverMarketplace -or $LocalHead -ne $recoveryCommit) {
+        throw 'Marketplace main contains unpublished commits. Review them before publishing. For the December 14 mixed-brand commit, use -RecoverMarketplace.'
+    }
+}
+
+function Save-MarketplaceRecovery([string]$LocalHead) {
+    & git -C $MarketplaceRepository show-ref --verify --quiet "refs/heads/$recoveryBranch"
+    $refStatus = $LASTEXITCODE
+    if ($refStatus -eq 1) {
+        Invoke-Git $MarketplaceRepository @('branch', $recoveryBranch, $LocalHead) | Out-Host
+    } elseif ($refStatus -ne 0) {
+        throw 'Could not inspect the Marketplace recovery branch.'
+    }
+    $saved = Invoke-Git $MarketplaceRepository @('rev-parse', "refs/heads/$recoveryBranch")
+    if ($saved -ne $LocalHead) { throw 'The existing Marketplace recovery branch points to a different commit.' }
+    Write-Host "Saved the mixed-brand commit locally as $recoveryBranch."
+}
+
+function Commit-StagedChanges([string]$Path, [string]$Message) {
+    $staged = @(Invoke-Git $Path @('diff', '--cached', '--name-only'))
+    if ($staged.Count -gt 0) { Invoke-Git $Path @('commit', '-m', $Message) | Out-Host }
+}
+
+function Sync-STIHLUpstream {
+    $upstream = Invoke-Git $Repository @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
+    if ($upstream -notlike 'origin/*') { throw 'The STIHL configurator must track an origin branch.' }
+    Invoke-Git $Repository @('fetch', 'origin') | Out-Host
+    & git -C $Repository merge --no-edit $upstream | Out-Host
     if ($LASTEXITCODE -ne 0) {
-        $conflicts = @(& git diff --name-only --diff-filter=U)
-        if ($LASTEXITCODE -ne 0) { throw "$Label conflict check failed." }
-        $unsupported = @($conflicts | Where-Object { $_ -ne 'data/marketplace-catalog.json' -and $_ -notmatch '^brands/stihl/data/[^/]+\.csv$' })
-        if (-not $Marketplace -or $conflicts.Count -eq 0 -or $unsupported.Count -gt 0) {
-            $mergePath = & git rev-parse --git-path MERGE_HEAD
-            if (Test-Path -LiteralPath $mergePath) {
-                & git merge --abort
-                if ($LASTEXITCODE -ne 0) { throw "$Label merge needs manual attention. Your pre-merge changes were committed. Do not reset the repository." }
-            }
-            throw "$Label upstream merge stopped. Local changes are committed and retained. Conflicting files: $($conflicts -join ', ')."
-        }
-        try {
-            foreach ($file in $conflicts) {
-                # Our workbook exports are authoritative; the combined catalog is rebuilt below.
-                $localEntry = @(& git ls-tree --name-only HEAD -- $file)
-                if ($LASTEXITCODE -ne 0) { throw "Could not inspect workbook export: $file" }
-                if ($localEntry.Count -eq 0) {
-                    & git rm --force -- $file
-                    if ($LASTEXITCODE -ne 0) { throw "Could not preserve removed workbook export: $file" }
-                } else {
-                    & git checkout --ours -- $file
-                    if ($LASTEXITCODE -ne 0) { throw "Could not preserve workbook export: $file" }
-                    & git add -- $file
-                    if ($LASTEXITCODE -ne 0) { throw "Could not stage preserved export: $file" }
-                }
-            }
-            & node.exe 'scripts/build-marketplace-catalog.cjs'
-            if ($LASTEXITCODE -ne 0) { throw 'Merged Marketplace catalog build failed.' }
-            & git add -- 'data/marketplace-catalog.json'
-            if ($LASTEXITCODE -ne 0) { throw 'Could not stage rebuilt Marketplace catalog.' }
-            & git commit -m 'Merge website updates while preserving STIHL workbook exports'
-            if ($LASTEXITCODE -ne 0) { throw 'Marketplace merge commit failed.' }
-        } catch {
-            $failure = $_
-            & git merge --abort
-            if ($LASTEXITCODE -ne 0) { throw 'Marketplace merge needs manual attention. Your original changes are committed; do not reset the repository.' }
-            throw $failure
-        }
+        $mergePath = Invoke-Git $Repository @('rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD')
+        if (Test-Path -LiteralPath $mergePath) { Invoke-Git $Repository @('merge', '--abort') | Out-Host }
+        throw 'The STIHL configurator has an upstream conflict. Its local commits are saved.'
     }
-    $after = & git rev-parse HEAD
-    if ($LASTEXITCODE -ne 0) { throw "$Label updated HEAD check failed." }
-    if ($Marketplace -and $before -ne $after) {
-        & node.exe 'scripts/build-marketplace-catalog.cjs'
-        if ($LASTEXITCODE -ne 0) { throw 'Marketplace catalog rebuild failed after upstream updates. No push was attempted.' }
-        Commit-LocalChanges $Label
-    }
+    Invoke-Git $Repository @('rev-parse', '@{u}')
 }
-function Prepare-Repository([string]$Path, [string]$Label, [switch]$Marketplace) {
-    Push-Location -LiteralPath $Path
-    try {
-        Commit-LocalChanges $Label
-        Merge-Upstream $Label -Marketplace:$Marketplace
-    } finally { Pop-Location }
-}
-function Commit-And-Push([string]$Path, [string]$Label) {
-    Push-Location -LiteralPath $Path
-    try {
-        Write-Host "`n$Label" -ForegroundColor Cyan
-        & git status --short
-        if ($LASTEXITCODE -ne 0) { throw "$Label git status failed." }
-        Commit-LocalChanges $Label
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            Merge-Upstream $Label -Marketplace:($Label -eq 'West End Marketplace')
-            $remoteBefore = & git rev-parse '@{u}'
-            if ($LASTEXITCODE -ne 0) { throw "$Label upstream check failed." }
-            & git push
-            if ($LASTEXITCODE -eq 0) { return }
-            & git fetch origin
-            if ($LASTEXITCODE -ne 0) { throw "$Label push and follow-up fetch failed. Local commits are saved." }
-            $remoteAfter = & git rev-parse '@{u}'
-            if ($LASTEXITCODE -ne 0) { throw "$Label upstream recheck failed." }
-            if ($remoteBefore -eq $remoteAfter) { throw "$Label push failed. Local commits are saved; check GitHub sign-in and repository permissions." }
-            Write-Host 'GitHub changed during publishing. Bringing in the newer updates and retrying.' -ForegroundColor Yellow
-        }
-        throw "$Label kept changing on GitHub. Local commits are saved. Run this button again."
-    } finally { Pop-Location }
-}
-try {
-    Assert-GitRepository $Repository
-    Assert-GitRepository $MarketplaceRepository
-    Assert-MarketplaceReady $MarketplaceRepository
-    Prepare-Repository $Repository 'STIHL configurator'
-    Prepare-Repository $MarketplaceRepository 'West End Marketplace' -Marketplace
-    Sync-STIHLMarketplace -Repository $Repository -MarketplaceRepository $MarketplaceRepository
+
+function Prepare-STIHLRepository {
+    $alreadyStaged = @(Invoke-Git $Repository @('diff', '--cached', '--name-only'))
+    if ($alreadyStaged.Count -gt 0) { throw 'Review the already staged STIHL configurator changes before using Commit and Push.' }
+
     $queueScript = Join-Path $Repository 'Build-STIHL-Webstore-Sync-Queue.ps1'
     if (Test-Path -LiteralPath $queueScript) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $queueScript -Repository $Repository
         if ($LASTEXITCODE -ne 0) { throw 'Webstore sync queue build failed.' }
     }
-    Commit-And-Push $Repository 'STIHL configurator'
-    Commit-And-Push $MarketplaceRepository 'West End Marketplace'
-    Write-Host "`nPASS: Both repositories committed and pushed." -ForegroundColor Green
+
+    $publishPaths = @('data', 'images', 'Commit-Push-STIHL.ps1')
+    $publishPaths = @($publishPaths | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $Repository $_)) -or
+            @(Invoke-Git $Repository @('ls-files', '--', $_)).Count -gt 0
+    })
+    try {
+        Invoke-Git $Repository (@('add', '-A', '--') + $publishPaths) | Out-Host
+        Assert-PublicStagedCsv $Repository $MarketplaceRepository
+        Commit-StagedChanges $Repository ("Update STIHL configurator " + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
+    } catch {
+        Invoke-Git $Repository (@('restore', '--staged', '--') + $publishPaths) | Out-Host
+        throw
+    }
+    Sync-STIHLUpstream
+}
+
+function Assert-PublicStagedCsv([string]$Checkout, [string]$ParserRoot) {
+    $parser = Join-Path $ParserRoot 'scripts\marketplace-sync.cjs'
+    Push-Location -LiteralPath $Checkout
+    try {
+        $check = @'
+const {execFileSync} = require("node:child_process");
+const {parse, isPrivate} = require(process.argv[2]);
+const git = (...args) => execFileSync("git", args, {encoding: "utf8", maxBuffer: 32 * 1024 * 1024});
+const files = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+  .split("\0").filter(file => /\.csv$/i.test(file));
+for (const file of files) {
+  if (parse(git("show", ":" + file)).headers.some(isPrivate)) {
+    console.error("Protected pricing header in " + file);
+    process.exitCode = 1;
+  }
+}
+if (!process.exitCode) console.log("SECURITY PASS: Staged CSVs contain no protected pricing headers.");
+'@
+        $check | & node.exe - $parser | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Protected-pricing check failed.' }
+    } finally { Pop-Location }
+}
+
+function New-MarketplaceCommit([string]$Worktree) {
+    Sync-STIHLMarketplace -Repository $Repository -MarketplaceRepository $Worktree
+    $changed = @(
+        Invoke-Git $Worktree @('diff', '--name-only', 'HEAD')
+        Invoke-Git $Worktree @('ls-files', '--others', '--exclude-standard')
+    )
+    $unexpected = @($changed | Where-Object {
+        $_ -notmatch '^brands/stihl/(data/[^/]+\.csv|images/.+)$' -and
+        $_ -notin @('data/marketplace-catalog.json', 'marketplace.html')
+    })
+    if ($unexpected.Count -gt 0) { throw "STIHL sync touched unexpected Marketplace files: $($unexpected -join ', ')." }
+    if ($changed.Count -eq 0) { return }
+
+    Invoke-Git $Worktree @('add', '-A', '--') | Out-Host
+    Invoke-Git $Worktree @('diff', '--cached', '--check') | Out-Host
+    Assert-PublicStagedCsv $Worktree $Worktree
+    Invoke-Git $Worktree @('diff', '--cached', '--stat') | Out-Host
+    if (-not $Preview) { Commit-StagedChanges $Worktree 'Update STIHL Marketplace catalog' }
+}
+
+function Update-LocalMarketplace([string]$OriginalHead, [string]$PublishedHead) {
+    if ((Invoke-Git $MarketplaceRepository @('rev-parse', 'HEAD')) -ne $OriginalHead -or
+        @(Invoke-Git $MarketplaceRepository @('status', '--porcelain')).Count -gt 0) {
+        Write-Warning 'Marketplace was published. The local checkout changed during publish and needs to be aligned separately.'
+        return
+    }
+    & git -C $MarketplaceRepository merge-base --is-ancestor $OriginalHead $PublishedHead
+    $ancestorStatus = $LASTEXITCODE
+    if ($ancestorStatus -eq 0) {
+        Invoke-Git $MarketplaceRepository @('merge', '--ff-only', $PublishedHead) | Out-Host
+    } elseif ($ancestorStatus -eq 1 -and $RecoverMarketplace -and $OriginalHead -eq $recoveryCommit) {
+        # This exact mixed commit was already preserved on a verified local branch.
+        Invoke-Git $MarketplaceRepository @('reset', '--keep', $PublishedHead) | Out-Host
+    } else {
+        throw 'Marketplace was published. The local checkout could not be aligned automatically.'
+    }
+}
+
+try {
+    $Repository = (Resolve-Path -LiteralPath $Repository).Path
+    $MarketplaceRepository = (Resolve-Path -LiteralPath $MarketplaceRepository).Path
+    Assert-GitRepository $Repository
+    Assert-GitRepository $MarketplaceRepository
+    Assert-MarketplaceReady $MarketplaceRepository
+    $originalHead = Invoke-Git $MarketplaceRepository @('rev-parse', 'HEAD')
+    $remoteHead = Get-MarketplaceUpstream
+    Assert-MarketplaceState $originalHead $remoteHead
+
+    if (-not $Preview) {
+        if ($RecoverMarketplace -and $originalHead -eq $recoveryCommit) { Save-MarketplaceRecovery $originalHead }
+        $sourceRemoteHead = Prepare-STIHLRepository
+        $sourceHead = Invoke-Git $Repository @('rev-parse', 'HEAD')
+    }
+
+    $published = $false
+    $sourcePushed = $false
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $worktree = Join-Path ([IO.Path]::GetTempPath()) ("stihl-marketplace-" + [Guid]::NewGuid().ToString('N'))
+        Invoke-Git $MarketplaceRepository @('worktree', 'add', '--detach', $worktree, $remoteHead) | Out-Host
+        try {
+            New-MarketplaceCommit $worktree
+            if ($Preview) {
+                Write-Host 'PREVIEW PASS: Marketplace catalog built from GitHub main. No commits were pushed.'
+                break
+            }
+
+            if ((Invoke-Git $Repository @('rev-parse', 'HEAD')) -ne $sourceHead) {
+                throw 'The STIHL configurator changed during the Marketplace build. Run Commit and Push again.'
+            }
+            if (-not $sourcePushed) {
+                & git -C $Repository push
+                if ($LASTEXITCODE -ne 0) {
+                    Invoke-Git $Repository @('fetch', 'origin') | Out-Host
+                    if ((Invoke-Git $Repository @('rev-parse', '@{u}')) -eq $sourceRemoteHead) {
+                        throw 'STIHL configurator push failed. Check your GitHub sign-in and permissions.'
+                    }
+                    $sourceRemoteHead = Sync-STIHLUpstream
+                    $sourceHead = Invoke-Git $Repository @('rev-parse', 'HEAD')
+                    Write-Host 'The STIHL branch advanced. Rebuilding Marketplace from the updated export.' -ForegroundColor Yellow
+                    continue
+                }
+                $sourcePushed = $true
+            }
+
+            $publishedHead = Invoke-Git $worktree @('rev-parse', 'HEAD')
+            & git -C $worktree push origin 'HEAD:refs/heads/main'
+            if ($LASTEXITCODE -eq 0) {
+                $published = $true
+                break
+            }
+            $newRemoteHead = Get-MarketplaceUpstream
+            if ($newRemoteHead -eq $remoteHead) {
+                throw 'Marketplace push failed. Check your GitHub sign-in and permissions.'
+            }
+            $remoteHead = $newRemoteHead
+            Write-Host 'GitHub main advanced. Rebuilding the STIHL update on the newer Marketplace checkout.' -ForegroundColor Yellow
+        } finally {
+            & git -C $MarketplaceRepository worktree remove --force $worktree
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove temporary worktree: $worktree" }
+        }
+    }
+
+    if (-not $Preview) {
+        if (-not $published) { throw 'GitHub branches kept changing during publish. Run Commit and Push again.' }
+        Update-LocalMarketplace $originalHead $publishedHead
+        Write-Host "PASS: STIHL and Marketplace published. Marketplace commit $publishedHead."
+    }
     if (-not $NoPause) { Read-Host 'Press Enter to close' | Out-Null }
     exit 0
 } catch {
@@ -143,4 +245,3 @@ try {
     if (-not $NoPause) { Read-Host 'Press Enter to close' | Out-Null }
     exit 1
 }
-
