@@ -32,21 +32,22 @@ function Get-MarketplaceUpstream {
     Invoke-Git $MarketplaceRepository @('rev-parse', 'refs/remotes/origin/main')
 }
 
+function Test-MarketplaceRecoverySaved {
+    $saved = & git -C $MarketplaceRepository rev-parse --verify --quiet "refs/heads/$recoveryBranch"
+    return ($LASTEXITCODE -eq 0 -and $saved -eq $recoveryCommit)
+}
+
 function Assert-MarketplaceState([string]$LocalHead, [string]$RemoteHead) {
     $branch = Invoke-Git $MarketplaceRepository @('symbolic-ref', '--short', 'HEAD')
     $upstream = Invoke-Git $MarketplaceRepository @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
     if ($branch -ne 'main' -or $upstream -ne 'origin/main') {
         throw 'Marketplace must be on main and track origin/main.'
     }
-    if (@(Invoke-Git $MarketplaceRepository @('status', '--porcelain')).Count -gt 0) {
-        throw 'The Marketplace checkout has local edits. Review them before publishing STIHL.'
-    }
-
     & git -C $MarketplaceRepository merge-base --is-ancestor $LocalHead $RemoteHead
     $ancestorStatus = $LASTEXITCODE
     if ($ancestorStatus -eq 0) { return }
     if ($ancestorStatus -ne 1) { throw 'Could not compare Marketplace main with GitHub.' }
-    if (-not $RecoverMarketplace -or $LocalHead -ne $recoveryCommit) {
+    if ($LocalHead -ne $recoveryCommit -or (-not $RecoverMarketplace -and -not (Test-MarketplaceRecoverySaved))) {
         throw 'Marketplace main contains unpublished commits. Review them before publishing. For the December 14 mixed-brand commit, use -RecoverMarketplace.'
     }
 }
@@ -152,20 +153,25 @@ function New-MarketplaceCommit([string]$Worktree) {
 }
 
 function Update-LocalMarketplace([string]$OriginalHead, [string]$PublishedHead) {
-    if ((Invoke-Git $MarketplaceRepository @('rev-parse', 'HEAD')) -ne $OriginalHead -or
-        @(Invoke-Git $MarketplaceRepository @('status', '--porcelain')).Count -gt 0) {
-        Write-Warning 'Marketplace was published. The local checkout changed during publish and needs to be aligned separately.'
+    $currentHead = Invoke-Git $MarketplaceRepository @('rev-parse', 'HEAD')
+    $trackedEdits = @(Invoke-Git $MarketplaceRepository @('status', '--porcelain', '--untracked-files=no'))
+    if ($currentHead -ne $OriginalHead -or $trackedEdits.Count -gt 0) {
+        Write-Warning 'Marketplace was published. The local checkout and its edits were left in place.'
         return
     }
-    & git -C $MarketplaceRepository merge-base --is-ancestor $OriginalHead $PublishedHead
-    $ancestorStatus = $LASTEXITCODE
-    if ($ancestorStatus -eq 0) {
-        Invoke-Git $MarketplaceRepository @('merge', '--ff-only', $PublishedHead) | Out-Host
-    } elseif ($ancestorStatus -eq 1 -and $RecoverMarketplace -and $OriginalHead -eq $recoveryCommit) {
-        # This exact mixed commit was already preserved on a verified local branch.
-        Invoke-Git $MarketplaceRepository @('reset', '--keep', $PublishedHead) | Out-Host
-    } else {
-        throw 'Marketplace was published. The local checkout could not be aligned automatically.'
+    try {
+        & git -C $MarketplaceRepository merge-base --is-ancestor $OriginalHead $PublishedHead
+        $ancestorStatus = $LASTEXITCODE
+        if ($ancestorStatus -eq 0) {
+            Invoke-Git $MarketplaceRepository @('merge', '--ff-only', $PublishedHead) | Out-Host
+        } elseif ($ancestorStatus -eq 1 -and $OriginalHead -eq $recoveryCommit -and (Test-MarketplaceRecoverySaved)) {
+            # The mixed commit is archived. --keep protects untracked files from an overwrite.
+            Invoke-Git $MarketplaceRepository @('reset', '--keep', $PublishedHead) | Out-Host
+        } else {
+            Write-Warning 'Marketplace was published. The local checkout could not be aligned automatically.'
+        }
+    } catch {
+        Write-Warning "Marketplace was published. Local alignment stopped: $($_.Exception.Message)"
     }
 }
 
@@ -178,9 +184,14 @@ try {
     $originalHead = Invoke-Git $MarketplaceRepository @('rev-parse', 'HEAD')
     $remoteHead = Get-MarketplaceUpstream
     Assert-MarketplaceState $originalHead $remoteHead
+    if (@(Invoke-Git $MarketplaceRepository @('status', '--porcelain', '--untracked-files=no')).Count -gt 0) {
+        Write-Host 'Local Marketplace edits are present. Publishing uses a separate checkout from GitHub main.'
+    }
 
     if (-not $Preview) {
-        if ($RecoverMarketplace -and $originalHead -eq $recoveryCommit) { Save-MarketplaceRecovery $originalHead }
+        if ($RecoverMarketplace -and $originalHead -eq $recoveryCommit -and -not (Test-MarketplaceRecoverySaved)) {
+            Save-MarketplaceRecovery $originalHead
+        }
         $sourceRemoteHead = Prepare-STIHLRepository
         $sourceHead = Invoke-Git $Repository @('rev-parse', 'HEAD')
     }
